@@ -215,10 +215,21 @@ pub fn parse_permission_target(s: &str) -> Result<(String, Option<String>), Stri
 /// resolves an "ask"-level permission for a tool invocation. the CLI prompts
 /// on /dev/tty (bypassable with --yes); an embedding host (hmux) routes it to
 /// a hub interception. async so the hmux impl can round-trip to the hub; the
-/// CLI impl is ready-synchronous. returns true to allow the call, false to deny.
+/// CLI impl is ready-synchronous. `Ok` allows the call; `Err` denies it and
+/// carries WHY, which is handed to the model with the refusal so it can explain
+/// it or choose another route in the same turn. an empty reason is a bare refusal.
 #[async_trait]
 pub trait PermissionResolver: Send + Sync {
-    async fn confirm(&self, tool_name: &str, input: &str) -> bool;
+    async fn confirm(&self, tool_name: &str, input: &str) -> Result<(), String>;
+}
+
+/// the tool error for a refused "ask", with the refuser's reason when it gave one.
+pub fn rejected(input: &str, reason: &str) -> ToolError {
+    let why = match reason.trim() {
+        "" => String::new(),
+        reason => format!(" -- reason: {reason}"),
+    };
+    ToolError::ToolCallError(format!("permission denied (user rejected): {input}{why}").into())
 }
 
 /// checks permission for a tool invocation, returning Ok(()) or a ToolError.
@@ -233,15 +244,10 @@ pub async fn check_tool_permission(
 ) -> Result<(), ToolError> {
     match permissions.check(tool_name, input, path_mode) {
         PermissionLevel::Allow => Ok(()),
-        PermissionLevel::Ask => {
-            if resolver.confirm(tool_name, input).await {
-                Ok(())
-            } else {
-                Err(ToolError::ToolCallError(
-                    format!("permission denied (user rejected): {}", input).into(),
-                ))
-            }
-        }
+        PermissionLevel::Ask => resolver
+            .confirm(tool_name, input)
+            .await
+            .map_err(|reason| rejected(input, &reason)),
         PermissionLevel::Deny => Err(ToolError::ToolCallError(
             format!("permission denied: {}", input).into(),
         )),
@@ -251,6 +257,42 @@ pub async fn check_tool_permission(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// a resolver that refuses every ask with one fixed reason.
+    struct Refuses(&'static str);
+
+    #[async_trait]
+    impl PermissionResolver for Refuses {
+        async fn confirm(&self, _tool: &str, _input: &str) -> Result<(), String> {
+            Err(self.0.to_string())
+        }
+    }
+
+    fn ask_everything() -> PermissionsConfig {
+        let mut tools = HashMap::new();
+        tools.insert("read".to_string(), Permission::Level(PermissionLevel::Ask));
+        PermissionsConfig { tools }
+    }
+
+    /// the refuser's reason reaches the tool error, which is what the model reads.
+    #[tokio::test]
+    async fn test_refusal_reason_is_in_the_error() {
+        let asked = ask_everything();
+        let err = check_tool_permission(&asked, &Refuses("not that file"), "read", "/x", true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("permission denied (user rejected): /x"),
+            "{err}"
+        );
+        assert!(err.contains("not that file"), "{err}");
+        let bare = check_tool_permission(&asked, &Refuses(""), "read", "/x", true)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(!bare.contains("reason"), "{bare}");
+    }
 
     // --- permission resolution (path mode for read) ---
 

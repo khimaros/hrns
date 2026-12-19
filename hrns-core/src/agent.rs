@@ -4,10 +4,11 @@
 
 use crate::config::ToolsConfig;
 use crate::permission::{PermissionResolver, PermissionsConfig};
-use crate::tools::{builtin_tools, ToolMiddleware};
+use crate::tools::{builtin_tools, LiveTools, ToolMiddleware};
 use futures_util::stream::StreamExt;
 use rig::agent::MultiTurnStreamItem;
 use rig::client::CompletionClient;
+use rig::completion::{GetTokenUsage, Usage};
 use rig::message::{
     AssistantContent, DocumentSourceKind, Image, ImageDetail, ImageMediaType,
     Message as ChatMessage, ToolResultContent, UserContent,
@@ -19,6 +20,29 @@ use rig::OneOrMany;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
+/// carries each tool-call argument delta out of rig's hook and into the loop, as
+/// `(call, name on the first delta, text)`.
+#[derive(Clone)]
+struct WritingHook(tokio::sync::mpsc::UnboundedSender<(String, Option<String>, String)>);
+
+impl<M: rig::completion::CompletionModel> rig::agent::PromptHook<M> for WritingHook {
+    async fn on_tool_call_delta(
+        &self,
+        _tool_call_id: &str,
+        internal_call_id: &str,
+        tool_name: Option<&str>,
+        tool_call_delta: &str,
+    ) -> rig::agent::HookAction {
+        // a closed channel means the run is over; there is nobody left to tell.
+        let _ = self.0.send((
+            internal_call_id.to_owned(),
+            tool_name.map(str::to_owned),
+            tool_call_delta.to_owned(),
+        ));
+        rig::agent::HookAction::cont()
+    }
+}
+
 /// how the loop reports what the model streams. the CLI renders to
 /// stdout/stderr (text to stdout, reasoning/tools to stderr); an embedding host
 /// (hmux) maps each call to a normalized hub event. one `run` uses one observer.
@@ -26,6 +50,10 @@ pub trait Observer: Send {
     fn text(&mut self, delta: &str);
     fn reasoning(&mut self, delta: &str);
     fn tool_call(&mut self, name: &str, args: &str);
+    /// a tool call the model is STILL WRITING: `args` is the argument text so far, a prefix of
+    /// the json `tool_call` will carry once it is whole. `call` tells concurrent calls apart and
+    /// means nothing outside one response. a no-op unless a renderer wants to show the write-out.
+    fn tool_writing(&mut self, _call: &str, _name: &str, _args: &str) {}
     fn tool_result(&mut self, result: &str);
     fn error(&mut self, message: &str);
     /// a steer restarted the turn: close the current message so the continuation
@@ -35,39 +63,79 @@ pub trait Observer: Send {
     fn end_stream(&mut self);
 }
 
-/// (role, text) for each message in a rig history, so a consumer can re-seed a
-/// forked/reverted session as normalized events. non-text content is dropped and
-/// empty messages are skipped.
-pub fn history_texts(history: &[ChatMessage]) -> Vec<(String, String)> {
-    history
-        .iter()
-        .filter_map(|m| match m {
-            ChatMessage::User { content } => {
-                let text: String = content.iter().filter_map(user_text).collect();
-                (!text.is_empty()).then(|| ("user".to_owned(), text))
-            }
+/// one piece of a conversation, in the order the model saw it. a provider-neutral
+/// reading of a rig history, so a consumer can replay a stored session as its own
+/// events without taking a rig dependency.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HistoryItem {
+    User(String),
+    Assistant(String),
+    Reasoning(String),
+    ToolCall {
+        id: String,
+        name: String,
+        args: serde_json::Value,
+    },
+    /// the result of the `ToolCall` carrying the same id.
+    ToolResult {
+        id: String,
+        text: String,
+    },
+}
+
+/// the items in a rig history. images and empty text are dropped, and the system
+/// prompt is applied per turn rather than stored, so it never appears.
+pub fn history_items(history: &[ChatMessage]) -> Vec<HistoryItem> {
+    let mut items = Vec::new();
+    for message in history {
+        match message {
+            ChatMessage::User { content } => items.extend(content.iter().filter_map(user_item)),
             ChatMessage::Assistant { content, .. } => {
-                let text: String = content.iter().filter_map(assistant_text).collect();
-                (!text.is_empty()).then(|| ("assistant".to_owned(), text))
+                items.extend(content.iter().filter_map(assistant_item))
             }
-            // the system prompt is applied separately, not part of the re-seeded history.
-            ChatMessage::System { .. } => None,
+            ChatMessage::System { .. } => {}
+        }
+    }
+    items
+}
+
+fn user_item(c: &UserContent) -> Option<HistoryItem> {
+    match c {
+        UserContent::Text(t) if !t.text.is_empty() => Some(HistoryItem::User(t.text.clone())),
+        UserContent::ToolResult(r) => Some(HistoryItem::ToolResult {
+            id: r.id.clone(),
+            text: tool_result_text(&r.content),
+        }),
+        _ => None,
+    }
+}
+
+fn assistant_item(c: &AssistantContent) -> Option<HistoryItem> {
+    match c {
+        AssistantContent::Text(t) if !t.text.is_empty() => {
+            Some(HistoryItem::Assistant(t.text.clone()))
+        }
+        AssistantContent::Reasoning(r) => Some(r.display_text())
+            .filter(|text| !text.is_empty())
+            .map(HistoryItem::Reasoning),
+        AssistantContent::ToolCall(call) => Some(HistoryItem::ToolCall {
+            id: call.id.clone(),
+            name: call.function.name.clone(),
+            args: call.function.arguments.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// a tool result's text, as the model was shown it.
+fn tool_result_text(content: &OneOrMany<ToolResultContent>) -> String {
+    content
+        .iter()
+        .filter_map(|c| match c {
+            ToolResultContent::Text(t) => Some(t.text.as_str()),
+            _ => None,
         })
         .collect()
-}
-
-fn user_text(c: &UserContent) -> Option<&str> {
-    match c {
-        UserContent::Text(t) => Some(t.text.as_str()),
-        _ => None,
-    }
-}
-
-fn assistant_text(c: &AssistantContent) -> Option<&str> {
-    match c {
-        AssistantContent::Text(t) => Some(t.text.as_str()),
-        _ => None,
-    }
 }
 
 /// an image attachment for a prompt: base64 data + its mime type, built from a
@@ -115,6 +183,11 @@ pub struct RunOutcome {
     pub exit_reason: &'static str,
     pub exit_error: Option<String>,
     pub history: Vec<ChatMessage>,
+    /// tokens summed over every request the turn made (a tool round-trip is two).
+    pub usage: Usage,
+    /// the final request's tokens alone, when the provider counted them: its input
+    /// plus its output is the size of the conversation as the model now holds it.
+    pub last_usage: Option<Usage>,
 }
 
 /// streams one turn: builds the provider client + agent, adds the tool set, and
@@ -166,6 +239,8 @@ pub async fn run(
     let prompt = ChatMessage::User {
         content: OneOrMany::many(parts).expect("prompt has at least the text part"),
     };
+    let mut usage = Usage::new();
+    let mut last_usage: Option<Usage> = None;
 
     macro_rules! build_openai_client {
         () => {{
@@ -177,6 +252,13 @@ pub async fn run(
         }};
     }
 
+    // rig reports a tool call's argument deltas to a HOOK and yields only the finished call on
+    // the stream, so the write-out reaches the loop through this channel instead.
+    let (writing_tx, mut writing_rx) = tokio::sync::mpsc::unbounded_channel();
+    let writing_hook = WritingHook(writing_tx);
+    // call -> (name, argument text so far), for the calls being written in this response.
+    let mut writing: std::collections::HashMap<String, (String, String)> = Default::default();
+
     // drives the streamed turn(s), reporting each item through the observer. an outer
     // loop restarts the stream on a steer (a redirect mid-generation).
     macro_rules! stream_loop {
@@ -186,7 +268,10 @@ pub async fn run(
             let mut next_prompt: Option<ChatMessage> = Some(prompt);
             'turn: while let Some(cur_prompt) = next_prompt.take() {
                 let cur_clone = cur_prompt.clone();
-                let mut stream = $agent.stream_chat(cur_prompt, &history).await;
+                let mut stream = $agent
+                    .stream_chat(cur_prompt, &history)
+                    .with_hook(writing_hook.clone())
+                    .await;
                 let mut partial = String::new();
                 loop {
                     let chunk_result = tokio::select! {
@@ -209,6 +294,18 @@ pub async fn run(
                             next_prompt = Some(ChatMessage::user(text));
                             continue 'turn;
                         }
+                        // BEFORE THE STREAM, so every delta of a call is reported ahead of the
+                        // finished call the stream yields next: the hook has already queued
+                        // them by the time that item is ready.
+                        Some((call, name, delta)) = writing_rx.recv() => {
+                            let entry = writing.entry(call.clone()).or_default();
+                            if let Some(name) = name {
+                                entry.0 = name;
+                            }
+                            entry.1.push_str(&delta);
+                            observer.tool_writing(&call, &entry.0, &entry.1);
+                            continue;
+                        }
                         item = stream.next() => match item {
                             Some(c) => c,
                             None => break,
@@ -227,8 +324,12 @@ pub async fn run(
                             observer.reasoning(&reasoning);
                         }
                         Ok(MultiTurnStreamItem::StreamAssistantItem(
-                            StreamedAssistantContent::ToolCall { tool_call, .. },
+                            StreamedAssistantContent::ToolCall {
+                                tool_call,
+                                internal_call_id,
+                            },
                         )) => {
+                            writing.remove(&internal_call_id);
                             observer.tool_call(
                                 &tool_call.function.name,
                                 &format!("{}", tool_call.function.arguments),
@@ -237,20 +338,19 @@ pub async fn run(
                         Ok(MultiTurnStreamItem::StreamUserItem(
                             StreamedUserContent::ToolResult { tool_result, .. },
                         )) => {
-                            let result_text: String = tool_result
-                                .content
-                                .iter()
-                                .filter_map(|c| match c {
-                                    ToolResultContent::Text(t) => Some(t.text.as_str()),
-                                    _ => None,
-                                })
-                                .collect::<Vec<_>>()
-                                .join("");
-                            observer.tool_result(&result_text);
+                            observer.tool_result(&tool_result_text(&tool_result.content));
+                        }
+                        // the request that produced the reply: what it counted is what the
+                        // conversation occupies in the model's window now.
+                        Ok(MultiTurnStreamItem::StreamAssistantItem(
+                            StreamedAssistantContent::Final(response),
+                        )) => {
+                            last_usage = response.token_usage().or(last_usage);
                         }
                         Ok(MultiTurnStreamItem::FinalResponse(fin)) => {
                             // append this turn's messages so the next turn runs with context.
                             history.extend(fin.history().unwrap_or_default().iter().cloned());
+                            usage += fin.usage();
                         }
                         Ok(_) => {}
                         Err(e) => {
@@ -280,6 +380,7 @@ pub async fn run(
                 builder = builder.preamble(cfg.system_prompt);
             }
             let agent = builder.tools(tools).build();
+            middleware.live_tools(LiveTools(agent.tool_server_handle.clone()));
             stream_loop!(agent)
         }};
     }
@@ -332,5 +433,53 @@ pub async fn run(
         exit_reason: exit.0,
         exit_error: exit.1,
         history,
+        usage,
+        last_usage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// a tool round-trip is a call in an assistant message and its result in the
+    /// NEXT user message, so a reading that keeps only text loses both.
+    #[test]
+    fn test_history_items_keep_tool_calls_and_their_results() {
+        let args = serde_json::json!({"path": "note.md"});
+        let history = vec![
+            ChatMessage::user("read it"),
+            ChatMessage::Assistant {
+                id: None,
+                content: OneOrMany::one(AssistantContent::tool_call("c1", "read", args.clone())),
+            },
+            ChatMessage::tool_result("c1", "the note"),
+            ChatMessage::assistant("done"),
+        ];
+        assert_eq!(
+            history_items(&history),
+            vec![
+                HistoryItem::User("read it".into()),
+                HistoryItem::ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    args,
+                },
+                HistoryItem::ToolResult {
+                    id: "c1".into(),
+                    text: "the note".into(),
+                },
+                HistoryItem::Assistant("done".into()),
+            ]
+        );
+    }
+
+    /// what the hmux backend relies on to keep a session on disk: a message read
+    /// back is the message that was written.
+    #[test]
+    fn test_a_history_message_survives_serde() {
+        let message = ChatMessage::tool_result("c1", "the note");
+        let line = serde_json::to_string(&message).unwrap();
+        assert_eq!(serde_json::from_str::<ChatMessage>(&line).unwrap(), message);
+    }
 }

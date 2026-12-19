@@ -44,6 +44,56 @@ def _clean_env(home):
             "HOME": str(home), "OPENAI_API_KEY": "test"}
 
 
+def run_hrns(fixture):
+    """seed a workspace from `fixture`, run hrns once against the mock, and return
+    (RunResult, the --list-hooks output)."""
+    fake = hc.start_fake_openai()
+    print(f"mock server on {fake.base_url}")
+    workdir = Path(tempfile.mkdtemp(prefix="hrns-llm-test-"))
+    try:
+        project = hc.seed_workspace(workdir / "project", fixture, make_git=True)
+        home = workdir / "home"
+        home.mkdir()
+        # hrns discovers hooks under .agents/hooks/ (not the fixture's hooks/).
+        agents_hooks = project / ".agents" / "hooks"
+        agents_hooks.mkdir(parents=True)
+        hook = agents_hooks / fixture.hook.name
+        shutil.copy(fixture.hook, hook)
+        hook.chmod(0o755)
+        (project / "hrns.toml").write_text(
+            f'default_max_turns = 1\n\n[hooks]\n"*" = true\n\n[tools]\n"*" = true\n\n'
+            f'[[providers]]\nname = "mock-openai"\nclient = "openai_completions"\n'
+            f'api_key = "test"\nbase_url = "{fake.base_url}"\n')
+        env = _clean_env(home)
+
+        # discovery sanity: hrns runs the hook's discover stage and surfaces
+        # every namespaced tool. isolated here for a clearer failure mode.
+        print("checking hook discovery...")
+        listed = subprocess.run([HRNS_BIN, "--list-hooks"], cwd=str(project),
+                                env=env, capture_output=True, text=True, timeout=20)
+
+        print("running hrns...")
+        proc = subprocess.Popen(
+            [HRNS_BIN, "--model", "mock-openai/fake-model", "-s", SYSTEM_PROMPT,
+             "-p", "hello", "-y", "-q"],
+            cwd=str(project), env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        build = hc.poll_for(lambda: hc.find_build_request(fake.captures()), proc, 30)
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            stdout, stderr = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout, stderr = proc.communicate()
+        caps = fake.captures()
+    finally:
+        fake.stop()
+        shutil.rmtree(workdir, ignore_errors=True)
+    return (hc.RunResult(build, None, caps, stdout, stderr),
+            (listed.stdout or "") + "\n" + (listed.stderr or ""))
+
+
 class HrnsAdapter(hc.HostAdapter):
     name = "hrns"
     wants_heartbeat = False
@@ -53,50 +103,8 @@ class HrnsAdapter(hc.HostAdapter):
         self.list_hooks_output = ""
 
     def run_build(self, fixture):
-        fake = hc.start_fake_openai()
-        print(f"mock server on {fake.base_url}")
-        workdir = Path(tempfile.mkdtemp(prefix="hrns-llm-test-"))
-        try:
-            project = hc.seed_workspace(workdir / "project", fixture, make_git=True)
-            home = workdir / "home"
-            home.mkdir()
-            # hrns discovers hooks under .agents/hooks/ (not the fixture's hooks/).
-            agents_hooks = project / ".agents" / "hooks"
-            agents_hooks.mkdir(parents=True)
-            shutil.copy(fixture.hook, agents_hooks / "hello.py")
-            (agents_hooks / "hello.py").chmod(0o755)
-            (project / "hrns.toml").write_text(
-                f'default_max_turns = 1\n\n[hooks]\n"*" = true\n\n[tools]\n"*" = true\n\n'
-                f'[[providers]]\nname = "mock-openai"\nclient = "openai_completions"\n'
-                f'api_key = "test"\nbase_url = "{fake.base_url}"\n')
-            env = _clean_env(home)
-
-            # discovery sanity: hrns runs the hook's discover stage and surfaces
-            # every namespaced tool. isolated here for a clearer failure mode.
-            print("checking hook discovery...")
-            listed = subprocess.run([HRNS_BIN, "--list-hooks"], cwd=str(project),
-                                    env=env, capture_output=True, text=True, timeout=20)
-            self.list_hooks_output = (listed.stdout or "") + "\n" + (listed.stderr or "")
-
-            print("running hrns...")
-            proc = subprocess.Popen(
-                [HRNS_BIN, "--model", "mock-openai/fake-model", "-s", SYSTEM_PROMPT,
-                 "-p", "hello", "-y", "-q"],
-                cwd=str(project), env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            build = hc.poll_for(lambda: hc.find_build_request(fake.captures()), proc, 30)
-            if proc.poll() is None:
-                proc.terminate()
-            try:
-                stdout, stderr = proc.communicate(timeout=15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                stdout, stderr = proc.communicate()
-            caps = fake.captures()
-        finally:
-            fake.stop()
-            shutil.rmtree(workdir, ignore_errors=True)
-        return hc.RunResult(build, None, caps, stdout, stderr)
+        result, self.list_hooks_output = run_hrns(fixture)
+        return result
 
     def extra_build_checks(self, body, fixture, runner):
         runner.check("model is fake-model", body.get("model") == "fake-model",
@@ -128,6 +136,21 @@ def check_list_hooks(adapter, runner):
         runner.check(f"--list-hooks: {t} surfaced", t in out)
 
 
+def scenario_noise(runner):
+    """a hook that prints junk around its one result line: hrns merges that line,
+    ignores the rest, and says so on stderr."""
+    result, _ = run_hrns(hc.Fixture(hc.NOISE_FIXTURE_DIR, "noise"))
+    hc.dump_artifacts(ARTIFACTS, "hrns_noise", result)
+    hc.assert_noise(result.build["body"] if result.build else None, runner)
+    hc.assert_noise_warning(result.stderr, runner)
+    # valid json that is not an object (an array, a scalar) is ignored just the
+    # same, so it is reported just the same, with the line itself.
+    for kind in ("array", "scalar"):
+        runner.check(f"noise: ignored {kind} line is reported with its text",
+                     any("stage=mutate_request" in l and f"{hc.NOISE_DISCARDED} {kind}" in l
+                         for l in result.stderr.splitlines()), result.stderr[-500:])
+
+
 def main():
     adapter = HrnsAdapter()
     if not hc.preflight(adapter):
@@ -136,6 +159,7 @@ def main():
     result = hc.run_conformance(adapter, runner)
     hc.dump_artifacts(ARTIFACTS, "hrns_integration", result)
     check_list_hooks(adapter, runner)
+    scenario_noise(runner)
     runner.summary()
     return runner.exit_code()
 

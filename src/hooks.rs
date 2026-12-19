@@ -738,19 +738,17 @@ fn invoke(script: &HookScript, stage: &str, input: &Value) -> Result<Value, Stri
         if line.is_empty() {
             continue;
         }
-        let value: Value = match serde_json::from_str(line) {
-            Ok(v) => v,
-            Err(e) => {
+        // a result is one json object on one line; anything else is ignored, and
+        // reported so a discarded answer does not look like no answer.
+        let obj = match serde_json::from_str(line) {
+            Ok(Value::Object(m)) => m,
+            _ => {
                 eprintln!(
-                    "hook {} stage={} dropped malformed line: {}",
-                    script.name, stage, e
+                    "hook {} stage={} ignored a line that is not a JSON object: {}",
+                    script.name, stage, line
                 );
                 continue;
             }
-        };
-        let obj = match value {
-            Value::Object(m) => m,
-            _ => continue,
         };
         for (k, v) in obj {
             if k == "log" {

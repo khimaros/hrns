@@ -5,10 +5,11 @@
 
 use crate::config::ToolsConfig;
 use crate::permission::{
-    check_tool_permission, PermissionLevel, PermissionResolver, PermissionsConfig,
+    check_tool_permission, rejected, PermissionLevel, PermissionResolver, PermissionsConfig,
 };
 use async_trait::async_trait;
 use rig::completion::ToolDefinition;
+use rig::tool::server::ToolServerHandle;
 use rig::tool::{Tool, ToolDyn, ToolError};
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -41,6 +42,23 @@ pub trait ToolMiddleware: Send + Sync {
     async fn after_tool(&self, tool: &str, call_id: &str, output: &str) -> Option<String>;
     /// extra model-callable tools the consumer contributes (already gated).
     fn extra_tools(&self) -> Vec<Box<dyn ToolDyn>>;
+    /// handed the turn's tool set once its agent is built. `extra_tools` is read once, before
+    /// the first request, so a consumer whose tools can appear mid-turn (a search that loads
+    /// one) declares them through this. the default keeps the set `extra_tools` gave.
+    fn live_tools(&self, _tools: LiveTools) {}
+}
+
+/// the tool set of a turn in flight. each model request declares what it holds at that moment.
+#[derive(Clone)]
+pub struct LiveTools(pub(crate) ToolServerHandle);
+
+impl LiveTools {
+    /// declare one more tool, from the turn's next model request on. the caller keeps names
+    /// unique: a name added twice is declared twice.
+    pub async fn add(&self, tool: impl ToolDyn + 'static) {
+        // rig's `add_tool` has no failing path; its `Result` is for the trait it mirrors.
+        let _ = self.0.add_tool(tool).await;
+    }
 }
 
 /// monotonic counter for `before_tool`/`after_tool` correlation ids.
@@ -267,13 +285,11 @@ impl Tool for BashTool {
             let level = self.permissions.check("bash", "", false);
             match level {
                 PermissionLevel::Allow => {}
-                PermissionLevel::Ask => {
-                    if !self.resolver.confirm("bash (complex)", &args.command).await {
-                        return Err(ToolError::ToolCallError(
-                            format!("permission denied (user rejected): {}", args.command).into(),
-                        ));
-                    }
-                }
+                PermissionLevel::Ask => self
+                    .resolver
+                    .confirm("bash (complex)", &args.command)
+                    .await
+                    .map_err(|reason| rejected(&args.command, &reason))?,
                 PermissionLevel::Deny => {
                     return Err(ToolError::ToolCallError(
                         format!("permission denied (shell metacharacters): {}", args.command)
@@ -309,6 +325,19 @@ impl Tool for BashTool {
         let after = self.middleware.after_tool("bash", &call_id, &result).await;
         Ok(after.unwrap_or(result))
     }
+}
+
+/// the definitions of the built-in tools a turn offers the model, in the order
+/// `builtin_tools` adds them and under the same activation rule. for a host that
+/// reports what the model was shown (hmux's `session.system_prompt`).
+pub fn builtin_tool_definitions(
+    tools: &ToolsConfig,
+    tools_override: &Option<Vec<String>>,
+) -> Vec<ToolDefinition> {
+    [read_tool_definition(), bash_tool_definition()]
+        .into_iter()
+        .filter(|d| tools.is_active(&d.name, tools_override))
+        .collect()
 }
 
 /// assembles the enabled built-in tools (gated by the `[tools]` config). the

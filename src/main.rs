@@ -369,8 +369,12 @@ struct TtyResolver;
 
 #[async_trait]
 impl PermissionResolver for TtyResolver {
-    async fn confirm(&self, tool_name: &str, input: &str) -> bool {
-        prompt_user_confirmation(tool_name, input)
+    async fn confirm(&self, tool_name: &str, input: &str) -> Result<(), String> {
+        // a tty answer is yes or no; there is no reason to pass on.
+        match prompt_user_confirmation(tool_name, input) {
+            true => Ok(()),
+            false => Err(String::new()),
+        }
     }
 }
 

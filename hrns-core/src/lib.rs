@@ -5,13 +5,14 @@
 //! decision is a caller-supplied [`PermissionResolver`]).
 
 pub mod agent;
+pub mod compact;
 pub mod config;
 pub mod glob;
 pub mod permission;
 pub mod resolve;
 pub mod tools;
 
-pub use agent::{history_texts, run, Attachment, Observer, RunConfig, RunOutcome};
+pub use agent::{history_items, run, Attachment, HistoryItem, Observer, RunConfig, RunOutcome};
 // the cancel handle a consumer triggers to abort an in-flight turn; re-exported
 // so the backend needs no direct tokio-util dependency.
 pub use config::{
@@ -20,7 +21,7 @@ pub use config::{
 };
 pub use glob::{glob_lookup, glob_matches};
 pub use permission::{
-    check_tool_permission, parse_permission_target, Permission, PermissionLevel,
+    check_tool_permission, parse_permission_target, rejected, Permission, PermissionLevel,
     PermissionOverride, PermissionResolver, PermissionsConfig,
 };
 pub use resolve::{
@@ -28,13 +29,22 @@ pub use resolve::{
     parse_markdown_with_frontmatter, AgentFrontmatter, Kind, ParsedDoc, SkillFrontmatter,
 };
 pub use tokio_util::sync::CancellationToken;
-pub use tools::{bash_tool_definition, read_tool_definition, BeforeTool, ToolMiddleware};
+pub use tools::{
+    bash_tool_definition, builtin_tool_definitions, read_tool_definition, BeforeTool, LiveTools,
+    ToolMiddleware,
+};
 
 // re-exported so a consumer (the hmux backend) can implement `ToolMiddleware`
-// without taking a direct rig dependency; it is the tool type in `extra_tools`.
-pub use rig::tool::ToolDyn;
+// without taking a direct rig dependency; it is the tool type in `extra_tools`,
+// and the other two are what its methods answer with.
+pub use rig::completion::ToolDefinition;
+pub use rig::tool::{ToolDyn, ToolError};
 
 // the opaque conversation-history message a consumer stores per session and
 // threads back into `run` for a follow-up turn. re-exported so the backend needs
-// no direct rig dependency; it never inspects it.
+// no direct rig dependency; it reads one through `history_items` and writes one
+// to disk through serde, and otherwise never inspects it.
 pub use rig::message::Message as ChatMessage;
+
+// the token counts in a `RunOutcome`, re-exported for the same reason.
+pub use rig::completion::Usage;

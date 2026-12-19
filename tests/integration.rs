@@ -598,3 +598,16 @@ fn test_empty_prompt_shows_usage() {
             "one of --prompt or stdin must be non-empty",
         ));
 }
+
+#[test]
+fn test_version_flag_reports_pkg_version() {
+    let dir = TempDir::new().unwrap();
+    hrns(&dir)
+        .arg("--version")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "hrns {}",
+            env!("CARGO_PKG_VERSION")
+        )));
+}
