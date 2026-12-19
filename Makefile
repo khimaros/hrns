@@ -9,10 +9,10 @@ LEVEL ?= minor
 # request and log dumps. `make build` and `make test-integration` make them
 # again offline. no clean-deps: crates live in ~/.cargo, shared with other repos.
 CLEAN_BUILD := target dist tests/.artifacts tests/__pycache__ scripts/__pycache__
-# `make clean-intermediates`: target less the files at the top of each
-# release/ dir, where build-release leaves hrns. the next build compiles
-# every crate again
+# `make clean-intermediates`: target less the top-level binaries in debug/ and
+# release/, plus python and test scratch. the next build compiles crates again.
 CLEAN_INTERMEDIATES := target
+CLEAN_SCRATCH := tests/.artifacts tests/__pycache__ scripts/__pycache__
 
 build:
 	cargo build --workspace
@@ -61,8 +61,9 @@ clean-build:
 clean-intermediates:
 	for t in $(CLEAN_INTERMEDIATES); do [ ! -d $$t ] || { \
 		find $$t -regextype posix-extended ! -type d ! -name CACHEDIR.TAG \
-			\( -name '*.d' -o ! -regex "$$t/([^/]+/)?release/[^/]+" \) -delete && \
+			\( -name '*.d' -o -name '*.rlib' -o ! -regex "$$t/([^/]+/)?(debug|release)/[^/]+" \) -delete && \
 		find $$t -mindepth 1 -type d -empty -delete; } || exit 1; done
+	rm -rf $(CLEAN_SCRATCH)
 .PHONY: clean-intermediates
 
 clean-deps:
