@@ -4,6 +4,7 @@
 import os
 import pathlib
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -11,10 +12,17 @@ import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
+RELEASE_NOTES = ROOT / ".github/release-notes.md"
 MISE_TOML = ROOT / "mise.toml"
 BUILD_RS = ROOT / "build.rs"
 MAKEFILE = ROOT / "Makefile"
 BUMP_SCRIPT = ROOT / "scripts/bump.py"
+HERO_TAPE = ROOT / "docs/media/hero.tape"
+HERO_PNG = ROOT / "docs/media/hero.png"
+README_MD = ROOT / "README.md"
+MAX_HERO_BYTES = 500 * 1024
+MD_H2_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
+MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 
 SHA_USES = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
 FULL_SHA = re.compile(r"^[^@]+@[0-9a-f]{40}$")
@@ -94,6 +102,71 @@ class ReleaseWorkflowTest(unittest.TestCase):
         self.assertIn("--clobber", self.text)
         self.assertIn("LC_ALL=C sha256sum", self.text)
         self.assertIn("SHA256SUMS", self.text)
+
+    def test_release_notes_exists_and_wired(self):
+        self.assertTrue(RELEASE_NOTES.is_file(), ".github/release-notes.md must exist")
+        notes = RELEASE_NOTES.read_text(encoding="utf-8")
+        self.assertTrue(notes.isascii(), "release notes must be ASCII only")
+        self.assertIn("## install", notes)
+        self.assertIn("reap install github.com/khimaros/hrns", notes)
+        self.assertIn("SHA256SUMS", notes)
+        self.assertIn("## quick start", notes)
+        publish = self.text.split("\n  publish:", 1)[1]
+        self.assertIn("actions/checkout@", publish)
+        self.assertIn(".github/release-notes.md", publish)
+        self.assertIn('--notes "$(cat .github/release-notes.md)" --generate-notes', publish)
+
+    def test_reap_compatible_tarball_layout(self):
+        self.assertIn("x86_64-unknown-linux-gnu", self.text)
+        self.assertIn("aarch64-unknown-linux-gnu", self.text)
+        self.assertIn('name="hrns-${GITHUB_REF_NAME}-${{ matrix.target }}"', self.text)
+        self.assertIn('tar -C dist -czf "dist/${name}.tar.gz" "${name}"', self.text)
+
+    def test_makefile_builds_and_retains_release_binary(self):
+        makefile_text = MAKEFILE.read_text(encoding="utf-8")
+        self.assertIn("release/hrns", makefile_text)
+        self.assertIn("\nbuild: build-release", makefile_text)
+        self.assertIn("\nrelease: build", makefile_text)
+        self.assertIn("\ntest-e2e: test-integration", makefile_text)
+        self.assertIn("\nprecommit: lint build test test-e2e", makefile_text)
+        clean_section = makefile_text.split("\nclean-intermediates:", 1)[1].split("\n.PHONY:", 1)[0]
+        self.assertIn("release/[^/]+", clean_section)
+        self.assertNotIn("debug|", clean_section)
+
+    def test_media_target_and_hero_asset(self):
+        makefile_text = MAKEFILE.read_text(encoding="utf-8")
+        self.assertIn("\nmedia: build", makefile_text, "Makefile must define media: build")
+        self.assertTrue(HERO_TAPE.is_file(), "docs/media/hero.tape must exist")
+        tape = HERO_TAPE.read_text(encoding="utf-8")
+        self.assertTrue(tape.isascii(), "hero.tape must be ASCII only")
+        self.assertIn("#09090b", tape)
+        self.assertIn("#ececee", tape)
+        self.assertIn("Set Width 1280", tape)
+        self.assertIn("Set Height 800", tape)
+        self.assertTrue(HERO_PNG.is_file(), "docs/media/hero.png must exist")
+        data = HERO_PNG.read_bytes()
+        self.assertLessEqual(len(data), MAX_HERO_BYTES, "hero.png must be <= 500 KB")
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"), "hero.png must be a valid PNG")
+        width, height = struct.unpack(">II", data[16:24])
+        self.assertEqual((width, height), (1280, 800))
+
+    def test_readme_repo_standards_funnel(self):
+        text = README_MD.read_text(encoding="utf-8")
+        self.assertTrue(text.isascii(), "README.md must be ASCII only")
+        headings = [m.group(1).strip() for m in MD_H2_RE.finditer(text)]
+        self.assertEqual(
+            headings,
+            ["features", "quick start", "usage", "architecture", "development"],
+        )
+        self.assertIn("![hrns CLI streaming agent pipeline](docs/media/hero.png)", text)
+        self.assertIn("status: active | tags: ai, cli", text)
+        self.assertIn("reap install github.com/khimaros/hrns", text)
+        self.assertLessEqual(len(text.splitlines()), 150)
+        for raw_link in MD_LINK_RE.findall(text):
+            target = raw_link.split("#", 1)[0].split("?", 1)[0].strip()
+            if not target or target.startswith(("http://", "https://", "mailto:", "data:")):
+                continue
+            self.assertTrue((ROOT / target).exists(), f"broken relative link in README.md: {raw_link}")
 
     def test_cargo_build_locked_and_remapped(self):
         build_text = self.text + "\n" + MAKEFILE.read_text(encoding="utf-8")

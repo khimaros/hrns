@@ -611,3 +611,333 @@ fn test_version_flag_reports_pkg_version() {
             env!("CARGO_PKG_VERSION")
         )));
 }
+
+// --- pi directories, deduplication, and conflict namespacing ---
+
+#[cfg(unix)]
+fn write_exec(path: &std::path::Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, body).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pi_dirs_discover_agents_skills_and_hooks() {
+    let work_dir = TempDir::new().unwrap();
+    let home_dir = TempDir::new().unwrap();
+    fs::create_dir_all(work_dir.path().join(".git")).unwrap();
+    fs::write(
+        work_dir.path().join("hrns.toml"),
+        "[skills]\n\"*\" = true\n[hooks]\n\"*\" = true\n",
+    )
+    .unwrap();
+
+    // local .pi/prompts/ (agent), .pi/skills/ (skill), .pi/hooks/ (hook)
+    let local_prompts = work_dir.path().join(".pi/prompts");
+    fs::create_dir_all(&local_prompts).unwrap();
+    fs::write(
+        local_prompts.join("pi-local.md"),
+        "---\ndescription: local pi prompt\n---\nLOCAL-PI-AGENT\n",
+    )
+    .unwrap();
+
+    let local_skill = work_dir.path().join(".pi/skills/pi-skill");
+    fs::create_dir_all(&local_skill).unwrap();
+    fs::write(
+        local_skill.join("SKILL.md"),
+        "---\ndescription: local pi skill\n---\nLOCAL-PI-SKILL\n",
+    )
+    .unwrap();
+
+    write_exec(
+        &work_dir.path().join(".pi/hooks/pihook.sh"),
+        "#!/bin/sh\nif [ \"$1\" = \"discover\" ]; then echo '{\"name\":\"pihook\",\"tools\":[{\"name\":\"ping\",\"description\":\"pi ping\",\"parameters\":{}}]}'; fi\n",
+    );
+
+    // global ~/.pi/agent/{prompts,skills,hooks}
+    let global_prompts = home_dir.path().join(".pi/agent/prompts");
+    fs::create_dir_all(&global_prompts).unwrap();
+    fs::write(
+        global_prompts.join("pi-global.md"),
+        "---\ndescription: global pi prompt\n---\nGLOBAL-PI-AGENT\n",
+    )
+    .unwrap();
+
+    let global_skill = home_dir.path().join(".pi/agent/skills/pi-global-skill");
+    fs::create_dir_all(&global_skill).unwrap();
+    fs::write(
+        global_skill.join("SKILL.md"),
+        "---\ndescription: global pi skill\n---\nGLOBAL-PI-SKILL\n",
+    )
+    .unwrap();
+
+    hrns_separate_home(&work_dir, &home_dir)
+        .arg("--list-agents")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("pi-local").and(predicate::str::contains("pi-global")));
+
+    hrns_separate_home(&work_dir, &home_dir)
+        .arg("--list-skills")
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("pi-skill").and(predicate::str::contains("pi-global-skill")),
+        );
+
+    hrns_separate_home(&work_dir, &home_dir)
+        .arg("--list-hooks")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("pihook").and(predicate::str::contains("pihook_ping")));
+
+    hrns_separate_home(&work_dir, &home_dir)
+        .args(["pi-local", "--skills", "pi-skill", "-p", "hi", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("LOCAL-PI-AGENT")
+                .and(predicate::str::contains("LOCAL-PI-SKILL")),
+        );
+
+    // PI_CODING_AGENT_DIR overrides ~/.pi/agent
+    let custom_pi = TempDir::new().unwrap();
+    fs::create_dir_all(custom_pi.path().join("prompts")).unwrap();
+    fs::write(
+        custom_pi.path().join("prompts/pi-env-agent.md"),
+        "---\ndescription: env pi prompt\n---\nENV-PI-AGENT\n",
+    )
+    .unwrap();
+    hrns_separate_home(&work_dir, &home_dir)
+        .env("PI_CODING_AGENT_DIR", custom_pi.path())
+        .arg("--list-agents")
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("pi-env-agent")
+                .and(predicate::str::contains("pi-global").not()),
+        );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_dedup_identical_across_dirs() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(
+        dir.path().join("hrns.toml"),
+        "[skills]\n\"*\" = true\n[hooks]\n\"*\" = true\n",
+    )
+    .unwrap();
+
+    let agent_body = "---\ndescription: shared agent\n---\nSHARED-AGENT-BODY\n";
+    for sub in [".opencode/agents", ".claude/agents", ".agents/agents", ".pi/prompts"] {
+        let p = dir.path().join(sub);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("shared.md"), agent_body).unwrap();
+    }
+
+    let skill_body = "---\ndescription: shared skill\n---\nSHARED-SKILL-BODY\n";
+    for sub in [".opencode/skills/shared-sk", ".pi/skills/shared-sk"] {
+        let p = dir.path().join(sub);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("SKILL.md"), skill_body).unwrap();
+    }
+
+    let hook_body = "#!/bin/sh\nif [ \"$1\" = \"discover\" ]; then echo '{\"name\":\"sharedhook\",\"tools\":[{\"name\":\"ping\",\"description\":\"p\",\"parameters\":{}}]}'; fi\n";
+    write_exec(&dir.path().join(".agents/hooks/sharedhook.sh"), hook_body);
+    write_exec(&dir.path().join(".pi/hooks/sharedhook.sh"), hook_body);
+
+    let agents_out = hrns(&dir).arg("--list-agents").output().unwrap();
+    let agents_stdout = String::from_utf8(agents_out.stdout).unwrap();
+    assert_eq!(
+        agents_stdout.lines().filter(|l| l.starts_with("shared ")).count(),
+        1,
+        "{}",
+        agents_stdout
+    );
+    assert!(!agents_stdout.contains("opencode/shared"), "{}", agents_stdout);
+    assert!(!agents_stdout.contains("pi/shared"), "{}", agents_stdout);
+
+    let skills_out = hrns(&dir).arg("--list-skills").output().unwrap();
+    let skills_stdout = String::from_utf8(skills_out.stdout).unwrap();
+    assert_eq!(
+        skills_stdout.lines().filter(|l| l.starts_with("shared-sk ")).count(),
+        1,
+        "{}",
+        skills_stdout
+    );
+    assert!(!skills_stdout.contains("pi/shared-sk"), "{}", skills_stdout);
+
+    let hooks_out = hrns(&dir).arg("--list-hooks").output().unwrap();
+    let hooks_stdout = String::from_utf8(hooks_out.stdout).unwrap();
+    assert_eq!(
+        hooks_stdout.lines().filter(|l| l.starts_with("sharedhook ")).count(),
+        1,
+        "{}",
+        hooks_stdout
+    );
+
+    hrns(&dir)
+        .args(["shared", "--skills", "shared-sk", "-p", "hi", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("SHARED-AGENT-BODY")
+                .and(predicate::str::contains("SHARED-SKILL-BODY")),
+        );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_namespace_differing_content_across_dirs() {
+    let dir = TempDir::new().unwrap();
+    fs::create_dir_all(dir.path().join(".git")).unwrap();
+    fs::write(
+        dir.path().join("hrns.toml"),
+        "[skills]\n\"*\" = true\n[hooks]\n\"*\" = true\n",
+    )
+    .unwrap();
+
+    // differing agent in opencode vs pi
+    fs::create_dir_all(dir.path().join(".opencode/agents")).unwrap();
+    fs::write(
+        dir.path().join(".opencode/agents/clash.md"),
+        "---\ndescription: opencode clash\n---\nOPENCODE-AGENT\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join(".pi/prompts")).unwrap();
+    fs::write(
+        dir.path().join(".pi/prompts/clash.md"),
+        "---\ndescription: pi clash\n---\nPI-AGENT\n",
+    )
+    .unwrap();
+
+    // differing skill in opencode vs pi, plus identical duplicate of opencode in claude
+    for (sub, body) in [
+        (".opencode/skills/clash-sk", "---\ndescription: oc\n---\nOPENCODE-SKILL\n"),
+        (".claude/skills/clash-sk", "---\ndescription: oc\n---\nOPENCODE-SKILL\n"),
+        (".pi/skills/clash-sk", "---\ndescription: pi\n---\nPI-SKILL\n"),
+    ] {
+        let p = dir.path().join(sub);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("SKILL.md"), body).unwrap();
+    }
+
+    // differing hook in opencode vs pi
+    write_exec(
+        &dir.path().join(".opencode/hooks/clashhook.sh"),
+        "#!/bin/sh\nif [ \"$1\" = \"discover\" ]; then echo '{\"name\":\"clashhook\",\"tools\":[{\"name\":\"ping\",\"description\":\"oc\",\"parameters\":{}}]}'; fi\n",
+    );
+    write_exec(
+        &dir.path().join(".pi/hooks/clashhook.sh"),
+        "#!/bin/sh\nif [ \"$1\" = \"discover\" ]; then echo '{\"name\":\"clashhook\",\"tools\":[{\"name\":\"ping\",\"description\":\"pi\",\"parameters\":{}}]}'; fi\n",
+    );
+
+    hrns(&dir)
+        .arg("--list-agents")
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("opencode/clash")
+                .and(predicate::str::contains("pi/clash")),
+        );
+
+    hrns(&dir)
+        .args(["opencode/clash", "-p", "hi", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("OPENCODE-AGENT"));
+
+    hrns(&dir)
+        .args(["pi/clash", "-p", "hi", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PI-AGENT"));
+
+    hrns(&dir)
+        .args(["clash", "-p", "hi", "--dry-run"])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("opencode/clash")
+                .and(predicate::str::contains("pi/clash")),
+        );
+
+    let skills_out = hrns(&dir).arg("--list-skills").output().unwrap();
+    let skills_stdout = String::from_utf8(skills_out.stdout).unwrap();
+    assert!(skills_stdout.contains("opencode/clash-sk"), "{}", skills_stdout);
+    assert!(skills_stdout.contains("pi/clash-sk"), "{}", skills_stdout);
+    assert!(!skills_stdout.contains("claude/clash-sk"), "{}", skills_stdout);
+
+    hrns(&dir)
+        .args(["-s", "base", "--skills", "pi/clash-sk", "-p", "hi", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("PI-SKILL"));
+
+    hrns(&dir)
+        .args(["-s", "base", "--skills", "opencode/clash-sk", "-p", "hi", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("OPENCODE-SKILL"));
+
+    // explicit namespace still works even when deduped against another source
+    hrns(&dir)
+        .args(["-s", "base", "--skills", "claude/clash-sk", "-p", "hi", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("OPENCODE-SKILL"));
+
+    hrns(&dir)
+        .arg("--list-hooks")
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("opencode/clashhook")
+                .and(predicate::str::contains("pi/clashhook"))
+                .and(predicate::str::contains("opencode_clashhook_ping"))
+                .and(predicate::str::contains("pi_clashhook_ping")),
+        );
+}
+
+#[test]
+fn test_local_overrides_global_within_same_source() {
+    let work_dir = TempDir::new().unwrap();
+    let home_dir = TempDir::new().unwrap();
+    fs::create_dir_all(work_dir.path().join(".git")).unwrap();
+
+    fs::create_dir_all(work_dir.path().join(".pi/prompts")).unwrap();
+    fs::write(
+        work_dir.path().join(".pi/prompts/solo.md"),
+        "---\ndescription: local\n---\nLOCAL-WINS\n",
+    )
+    .unwrap();
+    fs::create_dir_all(home_dir.path().join(".pi/agent/prompts")).unwrap();
+    fs::write(
+        home_dir.path().join(".pi/agent/prompts/solo.md"),
+        "---\ndescription: global\n---\nGLOBAL-LOSES\n",
+    )
+    .unwrap();
+
+    let out = hrns_separate_home(&work_dir, &home_dir)
+        .arg("--list-agents")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(stdout.matches("solo").count(), 1, "{}", stdout);
+    assert!(!stdout.contains("pi/solo"), "{}", stdout);
+
+    hrns_separate_home(&work_dir, &home_dir)
+        .args(["solo", "-p", "hi", "--dry-run"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("LOCAL-WINS")
+                .and(predicate::str::contains("GLOBAL-LOSES").not()),
+        );
+}

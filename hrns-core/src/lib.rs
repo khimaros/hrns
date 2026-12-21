@@ -25,8 +25,9 @@ pub use permission::{
     PermissionOverride, PermissionResolver, PermissionsConfig,
 };
 pub use resolve::{
-    append_skills, build_system_prompt, find_all_in_dirs, load_agent, load_skill,
-    parse_markdown_with_frontmatter, AgentFrontmatter, Kind, ParsedDoc, SkillFrontmatter,
+    append_skills, build_system_prompt, find_all_in_dirs, hook_search_dirs, load_agent, load_skill,
+    parse_markdown_with_frontmatter, resolve_candidates, AgentFrontmatter, Candidate, Kind,
+    ParsedDoc, SkillFrontmatter,
 };
 pub use tokio_util::sync::CancellationToken;
 pub use tools::{

@@ -22,7 +22,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use hrns_core::{check_tool_permission, PermissionResolver, PermissionsConfig};
+use hrns_core::{
+    check_tool_permission, hook_search_dirs, resolve_candidates, Candidate, PermissionResolver,
+    PermissionsConfig,
+};
 
 /// scripts whose basenames begin with these prefixes are skipped.
 const HOOK_IGNORE_PREFIXES: &[&str] = &[".", "__"];
@@ -99,24 +102,47 @@ pub struct HookManager {
 
 impl HookManager {
     /// discovers hooks under `hooks/` in every project and global base
-    /// directory used by hrns. each script is invoked once with the
-    /// `discover` stage to enumerate its tools.
+    /// directory used by hrns (including Pi). identical scripts across
+    /// directories are deduplicated; scripts with the same name and differing
+    /// content are namespaced by source (`<source>/<name>`).
     pub fn discover() -> Self {
-        let mut scripts: Vec<HookScript> = Vec::new();
-        let mut seen = std::collections::HashSet::<PathBuf>::new();
+        let mut raw: Vec<(&'static str, Vec<u8>, HookScript)> = Vec::new();
+        let mut seen_canon = std::collections::HashSet::<PathBuf>::new();
+        let mut seen_stem_bytes = std::collections::HashSet::<(String, Vec<u8>)>::new();
 
-        for dir in hook_dirs() {
-            collect_scripts(&dir, &mut seen, &mut scripts);
+        for (source, dir) in hook_search_dirs() {
+            collect_scripts(source, &dir, &mut seen_canon, &mut seen_stem_bytes, &mut raw);
         }
 
-        scripts.sort_by(|a, b| a.path.file_name().cmp(&b.path.file_name()));
-
-        for script in scripts.iter_mut() {
-            if let Err(e) = run_discover(script) {
+        let mut candidates = Vec::new();
+        for (source, bytes, mut script) in raw {
+            if let Err(e) = run_discover(&mut script) {
                 eprintln!("hook discover failed for {}: {}", script.path.display(), e);
             }
+            let base_name = script.name.clone();
+            candidates.push(Candidate {
+                source,
+                base_name,
+                content: bytes,
+                value: script,
+            });
         }
 
+        let mut scripts: Vec<HookScript> = resolve_candidates(candidates)
+            .into_iter()
+            .map(|(resolved_name, mut script)| {
+                if script.name != resolved_name {
+                    script.name = resolved_name;
+                    let prefix = script.name.replace('/', "_");
+                    for tool in &mut script.tools {
+                        tool.full_name = format!("{}_{}", prefix, tool.short_name);
+                    }
+                }
+                script
+            })
+            .collect();
+
+        scripts.sort_by(|a, b| a.name.cmp(&b.name));
         HookManager { scripts }
     }
 
@@ -385,66 +411,37 @@ impl HookTool {
     }
 }
 
-/// returns the search roots for `hooks/` in priority order: project bases
-/// walking up to git root, then global bases.
-fn hook_dirs() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let bases = [".opencode", ".claude", ".agents"];
-
-    let mut current = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    loop {
-        for base in &bases {
-            out.push(current.join(base).join("hooks"));
-        }
-        if current.join(".git").exists() {
-            break;
-        }
-        if !current.pop() {
-            break;
-        }
-    }
-
-    if let Ok(home) = env::var("HOME") {
-        let home_path = PathBuf::from(home);
-        for base in [
-            home_path.join(".config").join("opencode"),
-            home_path.join(".claude"),
-            home_path.join(".agents"),
-        ] {
-            out.push(base.join("hooks"));
-        }
-    }
-
-    out
-}
-
 /// collects executable hook scripts from a single `hooks/` directory.
 fn collect_scripts(
+    source: &'static str,
     dir: &Path,
-    seen: &mut std::collections::HashSet<PathBuf>,
-    out: &mut Vec<HookScript>,
+    seen_canon: &mut std::collections::HashSet<PathBuf>,
+    seen_stem_bytes: &mut std::collections::HashSet<(String, Vec<u8>)>,
+    out: &mut Vec<(&'static str, Vec<u8>, HookScript)>,
 ) {
     let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(_) => return,
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+
+    for path in paths {
         if !path.is_file() {
             continue;
         }
-        let stem = match path.file_name().and_then(|s| s.to_str()) {
+        let file_name = match path.file_name().and_then(|s| s.to_str()) {
             Some(s) => s.to_string(),
             None => continue,
         };
-        if HOOK_IGNORE_PREFIXES.iter().any(|p| stem.starts_with(p)) {
+        if HOOK_IGNORE_PREFIXES.iter().any(|p| file_name.starts_with(p)) {
             continue;
         }
         if !is_executable(&path) {
             continue;
         }
         let canon = path.canonicalize().unwrap_or(path.clone());
-        if !seen.insert(canon) {
+        if !seen_canon.insert(canon) {
             continue;
         }
         let default_name = path
@@ -452,12 +449,20 @@ fn collect_scripts(
             .and_then(|s| s.to_str())
             .unwrap_or("hook")
             .to_string();
-        out.push(HookScript {
-            name: default_name,
-            path,
-            test: None,
-            tools: Vec::new(),
-        });
+        let bytes = fs::read(&path).unwrap_or_default();
+        if !seen_stem_bytes.insert((default_name.clone(), bytes.clone())) {
+            continue;
+        }
+        out.push((
+            source,
+            bytes,
+            HookScript {
+                name: default_name,
+                path,
+                test: None,
+                tools: Vec::new(),
+            },
+        ));
     }
 }
 

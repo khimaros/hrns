@@ -1,21 +1,19 @@
-HRNS_BIN := $(PWD)/target/debug/hrns
+HRNS_BIN := $(PWD)/target/$(if $(TARGET),$(TARGET)/)release/hrns
 
 # TARGET selects a cross-compilation triple; unset builds for the host.
 CARGO_TARGET := $(if $(TARGET),--target $(TARGET))
 # LEVEL selects the default semver bump for `make bump` (patch|minor|major).
 LEVEL ?= minor
 
-# what `make clean-build` takes: cargo's output and the last integration run's
-# request and log dumps. `make build` and `make test-integration` make them
-# again offline. no clean-deps: crates live in ~/.cargo, shared with other repos.
+# what `make clean-build` takes: cargo's output, dist/, and test scratch.
+# no clean-deps: crates live in ~/.cargo, shared with other repos.
 CLEAN_BUILD := target dist tests/.artifacts tests/__pycache__ scripts/__pycache__
-# `make clean-intermediates`: target less the top-level binaries in debug/ and
-# release/, plus python and test scratch. the next build compiles crates again.
+# `make clean-intermediates`: target less the top-level binaries in release/,
+# stripping debug builds, heavy intermediates, and python/test scratch.
 CLEAN_INTERMEDIATES := target
 CLEAN_SCRATCH := tests/.artifacts tests/__pycache__ scripts/__pycache__
 
-build:
-	cargo build --workspace
+build: build-release
 .PHONY: build
 
 build-release:
@@ -23,7 +21,7 @@ build-release:
 		cargo build --workspace --release --locked $(CARGO_TARGET)
 .PHONY: build-release
 
-test:
+test: test-release
 	cargo test --workspace
 .PHONY: test
 
@@ -51,7 +49,23 @@ bump:
 	python3 ./scripts/bump.py --level "$(LEVEL)" $(if $(VERSION),--version "$(VERSION)")
 .PHONY: bump
 
-precommit: lint test test-release build test-e2e
+media: build
+	HRNS_BIN=$(HRNS_BIN) python3 ./scripts/capture_media.py
+.PHONY: media
+
+release: build
+	@ver="$$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"; \
+	triple="$(or $(TARGET),$$(rustc -vV | awk '/^host:/ { print $$2 }'))"; \
+	name="hrns-v$${ver}-$${triple}"; \
+	mkdir -p "dist/$${name}"; \
+	cp "$(HRNS_BIN)" "dist/$${name}/"; \
+	for f in LICENSE README.md hrns.example.toml; do [ -f "$$f" ] && cp "$$f" "dist/$${name}/"; done; \
+	tar -C dist -czf "dist/$${name}.tar.gz" "$${name}"; \
+	rm -rf "dist/$${name}"; \
+	(cd dist && LC_ALL=C sha256sum hrns-*.tar.gz > SHA256SUMS)
+.PHONY: release
+
+precommit: lint build test test-e2e
 .PHONY: precommit
 
 clean-build:
@@ -61,7 +75,7 @@ clean-build:
 clean-intermediates:
 	for t in $(CLEAN_INTERMEDIATES); do [ ! -d $$t ] || { \
 		find $$t -regextype posix-extended ! -type d ! -name CACHEDIR.TAG \
-			\( -name '*.d' -o -name '*.rlib' -o ! -regex "$$t/([^/]+/)?(debug|release)/[^/]+" \) -delete && \
+			\( -name '*.d' -o -name '*.rlib' -o -name '.cargo*' -o ! -regex "$$t/([^/]+/)?release/[^/]+" \) -delete && \
 		find $$t -mindepth 1 -type d -empty -delete; } || exit 1; done
 	rm -rf $(CLEAN_SCRATCH)
 .PHONY: clean-intermediates
